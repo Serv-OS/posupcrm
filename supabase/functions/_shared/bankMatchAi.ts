@@ -103,7 +103,9 @@ export async function aiMatch(admin: any, opts: { txnIds?: string[]; limit?: num
     method: "POST",
     headers: { "content-type": "application/json", "x-api-key": cfg.api_key, "anthropic-version": "2023-06-01" },
     body: JSON.stringify({
-      model: cfg.model || "claude-opus-5-5",
+      // Always Sonnet (Peter, 1 Dec 2026): it runs every 30 minutes on new bank lines,
+      // and on Opus it was the biggest Anthropic cost (about $50 a month).
+      model: "claude-sonnet-5-5",
       max_tokens: 8000,
       system: SYSTEM,
       tools: [TOOL],
