@@ -58,7 +58,7 @@ serve(async (req) => {
   if (!ticketId) return json({ error: "This link is not valid. Please ask us for a new one." }, 403);
 
   const { data: ticket } = await supabase
-    .from("tickets").select("id, ticket_number, status").eq("id", ticketId).maybeSingle();
+    .from("tickets").select("id, ticket_number, stage").eq("id", ticketId).maybeSingle();
   if (!ticket) return json({ error: "This link is not valid. Please ask us for a new one." }, 404);
 
   const countNow = async () => {
