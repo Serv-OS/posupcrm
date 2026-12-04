@@ -60,7 +60,9 @@ export default function App() {
   }
   if (creditMatch) {
     return <PublicCreditNote token={decodeURIComponent(creditMatch[1])} />;
-  if (uploadMatch) return <TicketUpload token={decodeURIComponent(uploadMatch[1])} />;
+  }
+  if (uploadMatch) {
+    return <TicketUpload token={decodeURIComponent(uploadMatch[1])} />;
   }
   if (bankCb) {
     return <BankCallback />;
