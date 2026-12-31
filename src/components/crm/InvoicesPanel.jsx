@@ -757,7 +757,11 @@ function ScheduleModal({ schedule, companies, locations, contacts, products = []
         const list = Number(l.unit_price) || 0;
         const disc = Math.min(100, Math.max(0, Number(l.discount) || 0));
         // Store the discounted price the generator charges, plus list price + % for editing.
-        return { name: l.name.trim(), description: (l.description || '').trim() || null, qty: Number(l.qty) || 1, unit_price: +(list * (1 - disc / 100)).toFixed(4), list_price: list, discount: disc };
+        return {
+          name: l.name.trim(), description: (l.description || '').trim() || null, qty: Number(l.qty) || 1, unit_price: +(list * (1 - disc / 100)).toFixed(4), list_price: list, discount: disc,
+          // A food hall schedule: each line keeps its unit, start, stop and first bill.
+          ...(s.is_group ? Object.fromEntries(GROUP_KEYS.filter(k => l[k] !== undefined && l[k] !== '').map(k => [k, l[k]])) : {}),
+        };
       }),
       terms: f.terms.trim() || null, notes: f.notes.trim() || null,
       auto_send: f.auto_send, active: f.active, created_by: s.created_by || profile.id,
@@ -837,6 +841,14 @@ function ScheduleModal({ schedule, companies, locations, contacts, products = []
                   <button onClick={() => setLines(p => p.filter((_, j) => j !== i))} title="Remove line" className="text-red-500 hover:text-red-600 text-lg leading-none shrink-0 px-1">&times;</button>
                 </div>
                 <input className={input + ' text-xs'} value={l.description || ''} onChange={e => setLine(i, 'description', e.target.value)} placeholder="Description (optional, shown on the invoice)" />
+                {s.is_group && (
+                  <div className="flex items-center gap-2 flex-wrap text-[11px] text-muted">
+                    <span className="font-semibold text-paper">{l.unit_name || 'All units'}</span>
+                    <span>· {l.starts_on ? `billed from ${l.starts_on}` : 'starts when the unit goes live'}</span>
+                    <span className="ml-auto">Stop from</span>
+                    <input type="date" className={input + ' !w-36 !py-1 text-xs'} value={l.ends_on || ''} onChange={e => setLine(i, 'ends_on', e.target.value || null)} />
+                  </div>
+                )}
                 <div className="grid grid-cols-3 gap-2">
                   <div><span className="text-[9px] text-muted block mb-0.5">Qty</span>
                     <input type="number" className={input} value={l.qty} onChange={e => setLine(i, 'qty', e.target.value)} placeholder="1" /></div>
@@ -871,6 +883,10 @@ function ScheduleModal({ schedule, companies, locations, contacts, products = []
     </div>
   );
 }
+
+// The keys a food hall schedule line carries besides its name and price (see
+// supabase/functions/_shared/hallBilling.ts). Saving the schedule keeps them.
+const GROUP_KEYS = ['tax_rate', 'product_id', 'unit_location_id', 'unit_name', 'quote_id', 'starts_on', 'ends_on', 'billed_once'];
 
 function Toggle({ checked, onChange, label: lbl }) {
   return (

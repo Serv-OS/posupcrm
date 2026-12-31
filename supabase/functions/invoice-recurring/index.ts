@@ -8,6 +8,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { invoiceEmailHtml, sendInvoiceEmail, money, balanceDue } from "../_shared/invoiceEmail.ts";
 import { buildInvoicePdfBytes } from "../_shared/invoicePdf.ts";
+import { groupRun } from "../_shared/hallBilling.ts";
 
 const json = (b: unknown, s = 200) => new Response(JSON.stringify(b), { status: s, headers: { "Content-Type": "application/json" } });
 
@@ -33,6 +34,17 @@ function advancePastToday(fromIso: string, frequency: string, dayOfMonth: number
   return next;
 }
 
+// A unit can go live (and its lines join the schedule) while this run is
+// billing. Save the schedule's lines as they are NOW, with the first bill
+// marked only on the lines this run billed, so a unit added meanwhile is kept.
+async function freshGroupLines(supabase: any, id: string, saved: any[]): Promise<any[]> {
+  const key = (l: any) => [l?.quote_id || "", l?.unit_location_id || "", l?.name || "", l?.starts_on || ""].join("|");
+  const billed = new Set(saved.filter((l) => l?.billed_once).map(key));
+  const { data } = await supabase.from("recurring_invoices").select("lines").eq("id", id).maybeSingle();
+  const now = Array.isArray(data?.lines) ? data.lines : saved;
+  return now.map((l: any) => (billed.has(key(l)) ? { ...l, billed_once: true } : l));
+}
+
 serve(async (req) => {
   if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
   const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -45,7 +57,23 @@ serve(async (req) => {
     const results: any[] = [];
     for (const sched of (due || [])) {
       try {
-        const lines = Array.isArray(sched.lines) ? sched.lines : [];
+        let lines = Array.isArray(sched.lines) ? sched.lines : [];
+        // A food hall's one schedule: each unit's lines from its own go live,
+        // a part period where it starts or stops (_shared/hallBilling.ts).
+        let groupSaved: any[] | null = null;
+        if (sched.is_group) {
+          const run = groupRun(lines, sched.next_run, sched.frequency, sched.day_of_month);
+          lines = run.bill;
+          groupSaved = run.saved;
+          if (!lines.length) {
+            await supabase.from("recurring_invoices").update({
+              next_run: advancePastToday(sched.next_run, sched.frequency, sched.day_of_month, todayIso),
+              last_run_at: new Date().toISOString(), lines: await freshGroupLines(supabase, sched.id, groupSaved),
+            }).eq("id", sched.id);
+            results.push({ schedule: sched.id, skipped: "food hall: no unit billed this period" });
+            continue;
+          }
+        }
         const subtotal = lines.reduce((s: number, l: any) => s + (Number(l.qty) || 1) * (Number(l.unit_price) || 0), 0);
         const taxAmount = lines.reduce((s: number, l: any) =>
           s + (Number(l.qty) || 1) * (Number(l.unit_price) || 0) * (Number(l.tax_rate ?? sched.tax_rate) || 0) / 100, 0);
@@ -80,6 +108,7 @@ serve(async (req) => {
             invoice_id: inv.id, name: l.name || "Item", description: l.description || null,
             qty: Number(l.qty) || 1, unit_price: Number(l.unit_price) || 0,
             tax_rate: Number(l.tax_rate ?? sched.tax_rate) || 0, sort: i,
+            unit_location_id: l.unit_location_id || null,
           })));
         }
 
@@ -94,6 +123,7 @@ serve(async (req) => {
         await supabase.from("recurring_invoices").update({
           next_run: advancePastToday(sched.next_run, sched.frequency, sched.day_of_month, todayIso),
           last_run_at: new Date().toISOString(),
+          ...(groupSaved ? { lines: await freshGroupLines(supabase, sched.id, groupSaved) } : {}),
         }).eq("id", sched.id);
 
         results.push({ schedule: sched.id, invoice: inv.invoice_number });

@@ -37,6 +37,13 @@ serve(async (req) => {
         supabase.from("support_settings").select("quote_terms, business_name, business_address, business_email, business_phone, quote_accent, logo_url").eq("id", 1).maybeSingle(),
       ]);
       if (quote.status === "sent") await supabase.from("quotes").update({ status: "viewed" }).eq("id", quote.id);
+      // Food hall quote: the unit each line is for, by its company's name.
+      const unitIds = [...new Set((items || []).map((it: any) => it.unit_location_id).filter(Boolean))];
+      const unitNames = new Map<string, string>();
+      if (unitIds.length) {
+        const { data: locs } = await supabase.from("locations").select("id, name, company:companies(name)").in("id", unitIds);
+        for (const l of locs || []) unitNames.set(l.id, (l as any).company?.name || l.name);
+      }
       const expired = quote.valid_until && new Date(quote.valid_until) < new Date(new Date().toDateString()) && !["won", "paid", "signed"].includes(quote.status);
       const s = settings || {};
       return json({
@@ -55,7 +62,7 @@ serve(async (req) => {
         company: company ? { name: company.name, address: [company.address, company.city, company.postcode].filter(Boolean).join(", ") } : null,
         contact: contact ? { name: [contact.first_name, contact.last_name].filter(Boolean).join(" "), email: contact.email, phone: contact.phone } : null,
         location: location ? { name: location.name, address: [location.address, location.city, location.postcode].filter(Boolean).join(", ") } : null,
-        items: items || [],
+        items: (items || []).map((it: any) => ({ ...it, unit_name: it.unit_location_id ? unitNames.get(it.unit_location_id) || null : null })),
       });
     }
 

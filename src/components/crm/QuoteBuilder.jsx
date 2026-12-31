@@ -26,6 +26,11 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
   const [company, setCompany] = useState(null);
   const [contact, setContact] = useState(null);
   const [locations, setLocations] = useState([]);
+  // Food hall (31 Dec 2026): the quote's company's units (each unit company's
+  // sites), so a line can be for one unit; and the hall this company is part
+  // of, so a unit's own quote can be billed to it.
+  const [units, setUnits] = useState([]);          // [{ id: location id, label, short }]
+  const [hall, setHall] = useState(null);          // { id, name } when the company is part of a hall
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   // Phone builder (21): which sheet is open — 'settings' | 'add' | 'terms' | 'link' | { item: idx }
@@ -51,8 +56,50 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
     } else {
       supabase.from('locations').select('id, name').order('name').limit(200).then(r => setLocations(r.data || []));
     }
+    loadHall(q.data?.company_id || null);
     if (q.data?.contact_id) supabase.from('contacts').select('id, first_name, last_name, email').eq('id', q.data.contact_id).single().then(r => setContact(r.data));
   };
+
+  // The food hall around this customer: its units (when it is a hall) and
+  // the hall it is part of (when it is a unit).
+  const loadHall = async (companyId) => {
+    if (!companyId) { setUnits([]); setHall(null); return; }
+    const [{ data: me }, { data: kids }] = await Promise.all([
+      supabase.from('companies').select('id, parent_company_id').eq('id', companyId).maybeSingle(),
+      supabase.from('companies').select('id, name').eq('parent_company_id', companyId).order('name'),
+    ]);
+    const ids = (kids || []).map(k => k.id);
+    const { data: sites } = ids.length ? await supabase.from('locations').select('id, name, company_id').in('company_id', ids).order('name') : { data: [] };
+    setUnits((sites || []).map(l => {
+      const co = (kids || []).find(k => k.id === l.company_id)?.name || '';
+      return { id: l.id, label: co && co !== l.name ? `${co} (${l.name})` : (co || l.name), short: co || l.name };
+    }));
+    if (me?.parent_company_id) {
+      const { data: h } = await supabase.from('companies').select('id, name').eq('id', me.parent_company_id).maybeSingle();
+      setHall(h || null);
+    } else setHall(null);
+  };
+  const unitName = (id) => units.find(u => u.id === id)?.short || '';
+  /** One line becomes the same line for every unit (hardware for each kitchen). */
+  const copyForEachUnit = (idx) => {
+    if (!units.length) return;
+    const it = items[idx];
+    setItems([...items.slice(0, idx), ...units.map(u => ({ ...it, id: undefined, unit_location_id: u.id })), ...items.slice(idx + 1)]);
+  };
+  // Each unit's part of the quote, for the summary under the totals.
+  const byUnit = useMemo(() => {
+    if (!units.length) return [];
+    const rows = new Map();
+    items.forEach(it => {
+      if (it.category === 'payments') return;
+      const k = it.unit_location_id || '';
+      const r = rows.get(k) || { id: k, oneOff: 0, monthly: 0, annual: 0 };
+      const lt = lineTotal(it);
+      if (it.billing_type === 'one_off') r.oneOff += lt; else if (it.billing_type === 'monthly') r.monthly += lt; else if (it.billing_type === 'annual') r.annual += lt;
+      rows.set(k, r);
+    });
+    return [...rows.values()].sort((a, b) => (a.id ? 0 : 1) - (b.id ? 0 : 1) || unitName(a.id).localeCompare(unitName(b.id)));
+  }, [items, units]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const setQ = (k, v) => setQuote(prev => ({ ...prev, [k]: v }));
   const updateItem = (idx, patch) => setItems(items.map((it, i) => i === idx ? { ...it, ...patch } : it));
@@ -92,6 +139,8 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
       payment_terms: quote.payment_terms, deposit_percent: Number(quote.deposit_percent) || 0,
       tax_rate: Number(quote.tax_rate) || 0, terms: quote.terms || null, notes: quote.notes || null,
       status: quote.status, location_id: quote.location_id || null,
+      // Food hall: who pays (null = this quote's company).
+      bill_to_company_id: hall && quote.bill_to_company_id === hall.id ? hall.id : null,
       one_off_subtotal: totals.oneOff, tax_amount: totals.tax, one_off_total: totals.oneOffTotal,
       recurring_arr: totals.recurringArr,
     }).eq('id', quoteId);
@@ -103,6 +152,8 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
         description: it.description || null, category: it.category, billing_type: it.billing_type,
         qty: Number(it.qty) || 0, unit_price: Number(it.unit_price) || 0, discount: Number(it.discount) || 0,
         tax_rate: Number(it.tax_rate) || 0, line_total: lineTotal(it), sort: i,
+        // Food hall: the unit this line is for (only units of this customer).
+        unit_location_id: it.unit_location_id && units.some(u => u.id === it.unit_location_id) ? it.unit_location_id : null,
       })));
     }
     setSaving(false); setSaved(true); setTimeout(() => setSaved(false), 2500);
@@ -113,6 +164,13 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
   const markWon = async () => {
     if (!confirm('Mark this quote as Won? This closes the deal and starts onboarding.')) return;
     await save();
+    // A food hall quote: the database makes one onboarding for each unit on it.
+    if (items.some(it => it.unit_location_id)) {
+      const { error } = await supabase.rpc('execute_quote', { p_quote_id: quoteId });
+      if (error) alert('Could not mark it won: ' + error.message);
+      load();
+      return;
+    }
     await supabase.from('quotes').update({ status: 'won' }).eq('id', quoteId);
     if (quote.deal_id) {
       await supabase.from('deals').update({ stage: 'closed_won', closed_at: new Date().toISOString() }).eq('id', quote.deal_id);
@@ -158,7 +216,7 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
                   <span className="text-[14px] font-medium text-paper flex-1 min-w-0 truncate">{it.name || 'Item'}</span>
                   <span className="font-mono text-[14px] font-semibold text-paper">{money(lineTotal(it))}{it.billing_type === 'monthly' ? '/mo' : ''}</span>
                 </div>
-                <div className="text-[12px] text-muted">{it.qty} × {money(it.unit_price)}{Number(it.discount) ? ` · discount ${it.discount}%` : ''}{it.category === 'saas' || it.category === 'payments' ? ` · ${CAT_LABEL[it.category]}` : ` · ${'VAT'} ${it.tax_rate ?? 20}%`}</div>
+                <div className="text-[12px] text-muted">{it.qty} × {money(it.unit_price)}{Number(it.discount) ? ` · discount ${it.discount}%` : ''}{it.category === 'saas' || it.category === 'payments' ? ` · ${CAT_LABEL[it.category]}` : ` · ${'VAT'} ${it.tax_rate ?? 20}%`}{units.length > 0 ? ` · ${it.unit_location_id ? unitName(it.unit_location_id) : 'All units'}` : ''}</div>
               </button>
             ))}
             {canWrite && (
@@ -199,6 +257,7 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
               { title: 'Dates & terms', fields: [
                 { key: 'valid_until', label: 'Valid until', type: 'date' }, { key: 'go_live_date', label: 'Go-live date', type: 'date' },
                 { key: 'payment_terms', label: 'Payment terms', type: 'select', options: [['pay_now', 'Charge full now'], ['deposit', 'Deposit'], ['invoice_later', 'Invoice later']] },
+                ...(hall ? [{ key: 'bill_to_company_id', label: 'Bill to', type: 'select', options: [['', `${company?.name || 'This unit'} pays`], [hall.id, `${hall.name} pays (food hall bill)`]] }] : []),
                 { key: 'deposit_percent', label: 'Deposit %', type: 'number' },
               ] },
             ]} />
@@ -221,6 +280,7 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
                   { key: 'name', label: 'Name' }, { key: 'description', label: 'Description (shown on the quote)', type: 'textarea' },
                   { key: 'category', label: 'Category', type: 'select', options: Object.entries(CAT_LABEL) },
                   { key: 'billing_type', label: 'Billing', type: 'select', options: [['one_off', 'One-off'], ['monthly', 'Monthly'], ['annual', 'Annual'], ['usage', 'Usage']] },
+                  ...(units.length ? [{ key: 'unit_location_id', label: 'Food hall unit', type: 'select', options: [['', 'All units'], ...units.map(u => [u.id, u.label])] }] : []),
                 ] },
                 { title: 'Price', summary: money(lineTotal(it)), fields: [
                   { key: 'qty', label: 'Qty', type: 'number' }, { key: 'unit_price', label: `Unit ${'£'}`, type: 'number' },
@@ -292,6 +352,18 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
                       <button onClick={() => removeItem(idx)} className="text-red-500 hover:text-red-600 text-sm shrink-0">×</button>
                     </div>
                     <input className={cell + ' w-full text-xs'} value={it.description || ''} onChange={e => updateItem(idx, { description: e.target.value })} placeholder="Description (shown on the quote)" />
+                    {units.length > 0 && (
+                      <div className="flex items-center gap-2">
+                        <span className="text-[9px] text-dim">Food hall unit</span>
+                        <select className={cell + ' text-xs flex-1'} value={it.unit_location_id || ''} onChange={e => updateItem(idx, { unit_location_id: e.target.value || null })}>
+                          <option value="">All units (the hall)</option>
+                          {units.map(u => <option key={u.id} value={u.id}>{u.label}</option>)}
+                        </select>
+                        {canWrite && !it.unit_location_id && units.length > 1 && (
+                          <button type="button" onClick={() => copyForEachUnit(idx)} className="text-[11px] text-ember hover:text-ember-deep font-semibold shrink-0">Copy for each unit</button>
+                        )}
+                      </div>
+                    )}
                     <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
                       <div><span className="text-[9px] text-dim block">Category</span>
                         <select className={cell + ' w-full text-xs'} value={it.category} onChange={e => updateItem(idx, { category: e.target.value })}>
@@ -331,6 +403,19 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
               {totals.recurringTax > 0 && <><Row k="VAT on recurring" v={money(totals.recurringTax)} sub />
               <Row k="Recurring inc VAT" v={money(totals.recurringGross)} bold /></>}
               <div className="text-[10px] text-dim mt-2 leading-relaxed">SaaS &amp; payments are the plan the customer agrees to (forecast ARR on the deal) — not charged here. One-off total is what Stripe captures.</div>
+              {byUnit.length > 0 && (
+                <div className="mt-3 pt-3 border-t border-bdr">
+                  <div className="text-xs font-bold text-paper mb-1">By unit (ex VAT)</div>
+                  {byUnit.map(r => (
+                    <div key={r.id || 'all'} className="flex items-baseline gap-2 text-xs py-0.5">
+                      <span className="flex-1 text-muted truncate">{r.id ? unitName(r.id) : 'All units'}</span>
+                      <span className="font-mono text-paper">{money(r.oneOff)}</span>
+                      <span className="font-mono text-muted w-24 text-right">{r.monthly ? `${money(r.monthly)}/mo` : r.annual ? `${money(r.annual)}/yr` : ''}</span>
+                    </div>
+                  ))}
+                  <div className="text-[10px] text-dim mt-1">The hall signs once and gets one bill. Each unit's monthly charge starts on its own go live day.</div>
+                </div>
+              )}
             </div>
 
             <div className="glass-card rounded-2xl p-4 space-y-3">
@@ -348,6 +433,15 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
                 <div><label className={label}>Payment terms</label><select className={input} value={quote.payment_terms} onChange={e => setQ('payment_terms', e.target.value)}>
                   <option value="pay_now">Charge full now</option><option value="deposit">Deposit</option><option value="invoice_later">Invoice later</option></select></div>
                 {quote.payment_terms === 'deposit' && <div><label className={label}>Deposit %</label><input type="number" className={input} value={quote.deposit_percent || 0} onChange={e => setQ('deposit_percent', e.target.value)} /></div>}
+                {hall && (
+                  <div className="col-span-2"><label className={label}>Bill to</label>
+                    <select className={input} value={quote.bill_to_company_id === hall.id ? hall.id : ''} onChange={e => setQ('bill_to_company_id', e.target.value || null)} disabled={!canWrite || ['signed', 'paid', 'won'].includes(quote.status)}>
+                      <option value="">{company?.name || 'This unit'} pays</option>
+                      <option value={hall.id}>{hall.name} pays (on the food hall's one bill)</option>
+                    </select>
+                    <div className="text-[11px] text-dim mt-1">This company is part of {hall.name}.</div>
+                  </div>
+                )}
               </div>
             </div>
 
